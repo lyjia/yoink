@@ -11,13 +11,15 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, Signal
+from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from yoink.argv import TOKEN, default_download_dir
 
 log = logging.getLogger(__name__)
 
 _PREFIX = TOKEN + "\t"
+# How long cancel waits after terminate() before it kills the process.
+CANCEL_GRACE_MS = 3000
 
 
 class JobState(Enum):
@@ -27,11 +29,18 @@ class JobState(Enum):
     POSTPROCESSING = "Processing"
     FINISHED = "Finished"
     FAILED = "Failed"
+    CANCELLING = "Cancelling"
     CANCELLED = "Cancelled"
+    CANCELLED_FORCED = "Cancelled (Forced)"
 
     @property
     def terminal(self) -> bool:
-        return self in (JobState.FINISHED, JobState.FAILED, JobState.CANCELLED)
+        return self in (
+            JobState.FINISHED,
+            JobState.FAILED,
+            JobState.CANCELLED,
+            JobState.CANCELLED_FORCED,
+        )
 
 
 @dataclass(frozen=True)
@@ -101,20 +110,41 @@ class DownloadJob(QObject):
         self._proc.start(str(self.binary), self.argv)
 
     def cancel(self) -> None:
-        if self.state.terminal:
+        """Ask the process to stop and return at once; `finished` reports the end.
+
+        terminate() first: the release binaries are PyInstaller one-file
+        builds, whose bootloader forwards SIGTERM to the real yt-dlp process
+        and cleans up, while SIGKILL would orphan that child. On Windows
+        terminate() cannot reach a console app, so there the kill after
+        CANCEL_GRACE_MS always does the work.
+        """
+        if self.state.terminal or self._cancel_requested:
             return
         self._cancel_requested = True
         if self._proc.state() == QProcess.ProcessState.NotRunning:
             self._set_state(JobState.CANCELLED)
             self.finished.emit()
             return
-        # Ask nicely first so yt-dlp can clean up part files; escalate if it
-        # does not exit promptly.
+        self._set_state(JobState.CANCELLING)
         self._proc.terminate()
-        if not self._proc.waitForFinished(3000):
-            self._proc.kill()
+        QTimer.singleShot(CANCEL_GRACE_MS, self, self._kill)
+
+    def wait_for_exit(self, ms: int) -> None:
+        """Block until the process exits, killing it after `ms`. Shutdown only."""
+        if self._proc.state() == QProcess.ProcessState.NotRunning:
+            return
+        if not self._proc.waitForFinished(max(ms, 0)):  # -1 would wait forever
+            self._kill()
+            self._proc.waitForFinished(1000)
 
     # ---- internals --------------------------------------------------------
+
+    def _kill(self) -> None:
+        # The grace timer fires even when the process already exited cleanly.
+        if self._proc.state() == QProcess.ProcessState.NotRunning:
+            return
+        self._set_state(JobState.CANCELLED_FORCED)
+        self._proc.kill()
 
     def _set_state(self, state: JobState) -> None:
         if state is self.state:
@@ -187,7 +217,8 @@ class DownloadJob(QObject):
                 self._buf[ch] = ""
 
         if self._cancel_requested:
-            self._set_state(JobState.CANCELLED)
+            if not self.state.terminal:  # else _kill() already set CANCELLED_FORCED
+                self._set_state(JobState.CANCELLED)
         elif exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0:
             self._set_state(JobState.FINISHED)
         else:
