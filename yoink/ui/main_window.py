@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QByteArray, QDeadlineTimer, QProcess, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from yoink import VERSION_LABEL, __version__, app, argv, binary, overrides, ytdlp_config
-from yoink.job import CANCEL_GRACE_MS, DownloadJob, JobState, Progress
+from yoink.job import DownloadJob, JobState, Progress, shutdown
 from yoink.ui.config_notice import ConfigNoticeDialog
 from yoink.ui.options_form import side_by_side
 from yoink.ui.prefs_dialog import PrefsDialog
@@ -674,11 +674,6 @@ class MainWindow(QMainWindow):
             self._probe = None  # so _probe_done ignores it
             proc.kill()
             proc.waitForFinished(1000)
-        # Signal every process at once, then wait for them all on one deadline.
-        running = [j for j in self.jobs if not j.state.terminal]
-        for j in running:
-            j.cancel()
-        deadline = QDeadlineTimer(CANCEL_GRACE_MS)
-        for j in running:
-            j.wait_for_exit(deadline.remainingTime())
+        # Every job is a child of the window, including ones whose row is gone.
+        shutdown(self.findChildren(DownloadJob))
         super().closeEvent(event)

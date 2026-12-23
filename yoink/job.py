@@ -7,11 +7,12 @@ stderr. Everything that is not a protocol line is kept in `log`.
 
 import json
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QDeadlineTimer, QObject, QProcess, QTimer, Signal
 
 from yoink.argv import TOKEN, default_download_dir
 
@@ -20,6 +21,8 @@ log = logging.getLogger(__name__)
 _PREFIX = TOKEN + "\t"
 # How long cancel waits after terminate() before it kills the process.
 CANCEL_GRACE_MS = 3000
+# How long shutdown waits for killed processes to be reaped.
+REAP_MS = 1000
 
 
 class JobState(Enum):
@@ -129,25 +132,29 @@ class DownloadJob(QObject):
         self._proc.terminate()
         QTimer.singleShot(CANCEL_GRACE_MS, self, self._kill)
 
-    def wait_for_exit(self, ms: int) -> None:
-        """Block until the process exits, killing it after `ms`. Shutdown only."""
-        if self._proc.state() == QProcess.ProcessState.NotRunning:
-            return
-        if not self._proc.waitForFinished(max(ms, 0)):  # -1 would wait forever
-            self._kill()
-            self._proc.waitForFinished(1000)
+    @property
+    def running(self) -> bool:
+        return self._proc.state() != QProcess.ProcessState.NotRunning
 
     # ---- internals --------------------------------------------------------
 
     def _kill(self) -> None:
         # The grace timer fires even when the process already exited cleanly.
-        if self._proc.state() == QProcess.ProcessState.NotRunning:
+        if not self.running:
             return
         self._set_state(JobState.CANCELLED_FORCED)
         self._proc.kill()
 
+    def _wait(self, deadline: QDeadlineTimer) -> None:
+        if self.running:
+            # Clamped: waitForFinished(-1) would wait forever.
+            self._proc.waitForFinished(max(deadline.remainingTime(), 0))
+
     def _set_state(self, state: JobState) -> None:
-        if state is self.state:
+        if state is self.state or self.state.terminal:
+            return
+        # Progress that arrives while yt-dlp winds down must not undo Cancelling.
+        if self._cancel_requested and state in (JobState.DOWNLOADING, JobState.POSTPROCESSING):
             return
         self.state = state
         self.state_changed.emit(state)
@@ -217,8 +224,7 @@ class DownloadJob(QObject):
                 self._buf[ch] = ""
 
         if self._cancel_requested:
-            if not self.state.terminal:  # else _kill() already set CANCELLED_FORCED
-                self._set_state(JobState.CANCELLED)
+            self._set_state(JobState.CANCELLED)  # no-op after _kill()'s CANCELLED_FORCED
         elif exit_status == QProcess.ExitStatus.NormalExit and exit_code == 0:
             self._set_state(JobState.FINISHED)
         else:
@@ -237,3 +243,27 @@ class DownloadJob(QObject):
             if line.startswith("ERROR:"):
                 return line[len("ERROR:") :].strip()
         return self.log[-1] if self.log else ""
+
+
+def shutdown(jobs: Iterable[DownloadJob]) -> None:
+    """Stop every running job before the app exits. Blocks; for window close only.
+
+    The grace timers cannot fire while this blocks the event loop, so it does
+    their work: terminate all, wait on one shared deadline, kill the
+    survivors, then reap them on a second shared deadline.
+    """
+    live = [j for j in jobs if j.running]
+    for j in live:
+        j.cancel()  # a no-op for jobs already cancelling
+    deadline = QDeadlineTimer(CANCEL_GRACE_MS)
+    for j in live:
+        j._wait(deadline)
+    survivors = [j for j in live if j.running]
+    for j in survivors:
+        j._kill()
+    deadline = QDeadlineTimer(REAP_MS)
+    for j in survivors:
+        j._wait(deadline)
+    for j in survivors:
+        if j.running:
+            log.warning("yt-dlp for %s did not exit after kill()", j.url)

@@ -19,8 +19,8 @@ process; nothing from yt-dlp is imported into the Python process.
    runs. A Reset button returns every control to following the config.
 3. **Drive the binary, never import.** One `QProcess` per download. Cancel is
    `terminate()` with a timed `kill()` fallback, never a blocking wait on the
-   UI thread; closing the window waits once for all jobs, bounded by the same
-   grace period. Progress is parsed from stdout. No threads.
+   UI thread; closing the window blocks once for all jobs, bounded by the
+   grace period plus a short reap budget. Progress is parsed from stdout. No threads.
 4. **Never clobber the user's config.** Edits to the yt-dlp config are
    line-level and round-trip: comments, ordering, and lines Yoink does not
    understand are preserved byte for byte.
@@ -155,8 +155,15 @@ the process exits, the job ends `cancelled`. If it is still running after
 `CANCEL_GRACE_MS` (3 s), a single-shot timer calls `kill()` and the job ends
 `cancelled (forced)`; a partial `.part` file may remain. On Windows
 `terminate()` cannot reach a console app, so every cancel there takes the
-forced path. Removing a row detaches the job (`blockSignals`), so a job still
-winding down never reaches the table again.
+forced path. Once a cancel starts, late progress lines no longer change the
+state, so `cancelling` cannot fall back to `downloading`. Removing a row
+detaches the job (`blockSignals`), so a job still winding down never reaches
+the table again.
+
+Window close calls `job.shutdown()` on every job the window owns, including
+jobs whose rows were removed. It terminates them all, waits on one shared
+grace deadline, kills the survivors together, and waits on one shared reap
+budget (`REAP_MS`, 1 s). A process still alive after that is logged.
 
 Yoink passes `--progress` on the command line, which beats `--quiet` or
 `--no-progress` in a user config, so the protocol lines still arrive.
