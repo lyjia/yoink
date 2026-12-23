@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import urlparse
 
-from PySide6.QtCore import QByteArray, QProcess, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, QDeadlineTimer, QProcess, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from yoink import VERSION_LABEL, __version__, app, argv, binary, overrides, ytdlp_config
-from yoink.job import DownloadJob, JobState, Progress
+from yoink.job import CANCEL_GRACE_MS, DownloadJob, JobState, Progress
 from yoink.ui.config_notice import ConfigNoticeDialog
 from yoink.ui.options_form import side_by_side
 from yoink.ui.prefs_dialog import PrefsDialog
@@ -91,7 +91,9 @@ STATE_ICONS = {
     JobState.POSTPROCESSING: SP.SP_FileDialogContentsView,
     JobState.FINISHED: SP.SP_DialogApplyButton,
     JobState.FAILED: SP.SP_MessageBoxCritical,
+    JobState.CANCELLING: SP.SP_BrowserStop,
     JobState.CANCELLED: SP.SP_DialogCancelButton,
+    JobState.CANCELLED_FORCED: SP.SP_MessageBoxWarning,
 }
 
 # Known cookie extraction pitfalls (docs/DESIGN.md section 4).
@@ -602,6 +604,7 @@ class MainWindow(QMainWindow):
     def _remove(self, job: DownloadJob) -> None:
         self.table.removeRow(self._row(job))
         self.jobs.remove(job)
+        job.blockSignals(True)  # the row is gone; the job may still be winding down
 
     def _row(self, job: DownloadJob) -> int:
         return self.jobs.index(job)
@@ -644,6 +647,10 @@ class MainWindow(QMainWindow):
         if job.state is JobState.FAILED:
             self._item(row, C_FILE).setText(job.error_text)
             self._item(row, C_FILE).setToolTip("\n".join(job.log[-20:]))
+        elif job.state is JobState.CANCELLED_FORCED:
+            self._item(row, C_STATUS).setToolTip(
+                "yt-dlp did not exit when asked and was killed. A partial .part file may remain."
+            )
         # Clear, and Open once there is a file to open.
         clear = self._tool_button(SP.SP_TrashIcon, "Remove from list", lambda: self._remove(job))
         buttons = [clear]
@@ -667,6 +674,11 @@ class MainWindow(QMainWindow):
             self._probe = None  # so _probe_done ignores it
             proc.kill()
             proc.waitForFinished(1000)
-        for job in self.jobs:
-            job.cancel()
+        # Signal every process at once, then wait for them all on one deadline.
+        running = [j for j in self.jobs if not j.state.terminal]
+        for j in running:
+            j.cancel()
+        deadline = QDeadlineTimer(CANCEL_GRACE_MS)
+        for j in running:
+            j.wait_for_exit(deadline.remainingTime())
         super().closeEvent(event)

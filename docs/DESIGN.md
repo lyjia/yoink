@@ -18,7 +18,9 @@ process; nothing from yt-dlp is imported into the Python process.
    command line. Overrides are Yoink state and never reach plain `yt-dlp`
    runs. A Reset button returns every control to following the config.
 3. **Drive the binary, never import.** One `QProcess` per download. Cancel is
-   `kill()`. Progress is parsed from stdout. No threads.
+   `terminate()` with a timed `kill()` fallback, never a blocking wait on the
+   UI thread; closing the window waits once for all jobs, bounded by the same
+   grace period. Progress is parsed from stdout. No threads.
 4. **Never clobber the user's config.** Edits to the yt-dlp config are
    line-level and round-trip: comments, ordering, and lines Yoink does not
    understand are preserved byte for byte.
@@ -142,8 +144,19 @@ routes lines starting with `YOINK\t` to typed signals
 everything else to an in-memory log. `metadata` carries the five META
 fields (2.2), each an empty string where yt-dlp has no value. States:
 `queued`, `starting`, `downloading`, `postprocessing`, `finished`,
-`failed`, `cancelled`. Exit code non-zero with no `DONE` line means
-`failed`; the last stderr lines become the row's error text.
+`failed`, `cancelling`, `cancelled`, `cancelled (forced)`. Exit code
+non-zero with no `DONE` line means `failed`; the last stderr lines become
+the row's error text.
+
+Cancel sends `terminate()` and moves the job to `cancelling` at once. The
+release binaries are PyInstaller one-file builds whose bootloader forwards
+SIGTERM to the real yt-dlp process, so a polite stop does not orphan it. If
+the process exits, the job ends `cancelled`. If it is still running after
+`CANCEL_GRACE_MS` (3 s), a single-shot timer calls `kill()` and the job ends
+`cancelled (forced)`; a partial `.part` file may remain. On Windows
+`terminate()` cannot reach a console app, so every cancel there takes the
+forced path. Removing a row detaches the job (`blockSignals`), so a job still
+winding down never reaches the table again.
 
 Yoink passes `--progress` on the command line, which beats `--quiet` or
 `--no-progress` in a user config, so the protocol lines still arrive.
